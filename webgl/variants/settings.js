@@ -97,7 +97,7 @@ export const lab = globalThis.__cardLab = {
 };
 
 // A baked preset: settings only. The page colours follow the backdrop.
-if (exported) {
+if (exported && !document.documentElement.dataset.theme) {
     const backdrop = BACKDROPS[lab.backdrop];
     if (backdrop) applyPageColours(backdrop);
 }

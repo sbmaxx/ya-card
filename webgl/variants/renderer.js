@@ -1,8 +1,13 @@
 import { cards, logos } from '../data.js';
 import { fontOf } from './fonts.js';
 
+// Each theme is a separate module instance. Keep its settings when another
+// instance installs its own preset in the same window. The lab edits in place.
+let localSettings;
+const settings = () => localSettings ??= globalThis.__cardLab;
+
 // The card's typeface (lab setting or the baked look), and its three weights loaded.
-const cardFont = () => fontOf(globalThis.__cardLab?.font ?? 0).family;
+const cardFont = () => fontOf(settings()?.font ?? 0).family;
 export const loadCardFont = () => Promise.all([400, 500, 600].map(weight => document.fonts.load(`${weight} 16px "${cardFont()}"`)));
 import { createReliefMaps } from './relief.js';
 import { direction } from './directions.js';
@@ -84,7 +89,7 @@ const baseProfiles = { logo: LOGO_SHAPES[logoShape], name: NAME_SHAPES[nameShape
 // room within a pixel or two — floor, horizon, lamps — as parallel lines.
 const BEVELS = [{ depth: 1, bevel: 1 }, { depth: .6, bevel: 1.6 }, { depth: 0, bevel: 1 }];
 const reliefProfiles = () => {
-    const lab = globalThis.__cardLab;
+    const lab = settings();
     const curve = lab ? lab.bevel ?? 0 : 0, bevel = BEVELS[curve];
     const scale = (profile, k) => {
         if (profile.shape !== 'raised') return { ...profile, depth: profile.depth * k };
@@ -97,18 +102,25 @@ const reliefProfiles = () => {
 };
 const occlusion = shape => shape === 'vcut' ? '.42' : shape === 'deboss' ? '.55' : null;
 
+// The next scene (or the next page when graphics change) picks up the
+// moving light and the card's pose. Never resume an unrelated visit.
+const RESUME_KEY = 'card-resume';
+const resume = (() => {
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(RESUME_KEY));
+        sessionStorage.removeItem(RESUME_KEY);
+        return saved && saved.path === location.pathname && Date.now() - saved.at < 15000 ? saved : null;
+    } catch { return null; }
+})();
+if (resume) document.documentElement.classList.add('card-resumed');
+
 const between = (min, max) => min + Math.random() * (max - min);
-const variation = {
-    poseX: between(-.035, .035), poseY: between(-.045, .045), poseZ: between(-.012, .012),
+const variation = resume?.variation ?? {
     phaseX: between(0, Math.PI * 2), phaseY: between(0, Math.PI * 2), phaseZ: between(0, Math.PI * 2),
     floatPhase: between(0, Math.PI * 2), idleSpeed: between(.85, 1.15), idleAmplitude: between(.8, 1.15),
     lightPhase: between(0, Math.PI * 2), lightPeriod: between(16, 22), lightTravel: between(.85, 1.15),
-    // The intro's entrance, new on every load: the plate turns in from either
-    // side, tipped up or (less often) down, with a little roll, and the light
-    // sweeps in from the side it turns towards. Drawn last, so the values
-    // above stay the same for a given seed.
-    introSide: Math.random() < .5 ? -1 : 1, introTurn: between(.42, .62),
-    introTip: between(.10, .26) * (Math.random() < .7 ? 1 : -1), introRoll: between(-.05, .05),
+    // The plate approaches straight on. The key light sweeps from either side.
+    introSide: Math.random() < .5 ? -1 : 1,
     introDepth: between(.28, .40), introSweep: between(.95, 1.25)
 };
 
@@ -154,6 +166,10 @@ const MAX_LIGHTS = 12;
 // The studio shader's loop counts (uLoopCounts): lettering samples, brushing
 // taps, chamfer samples, parallax layers.
 const LOOP_COUNTS = new Int32Array([8, 7, 8, 40]);
+// Keep Direct3D's compiler from unrolling the expensive studio loops.
+// Other platforms use constant loop bounds with the same sample counts.
+const windows = typeof navigator !== 'undefined' && /Windows/.test(navigator.userAgent);
+const loopBound = (uniform, count) => windows ? uniform : String(count);
 export { LIGHT_SETUPS };
 for (const setup of Object.values(LIGHT_SETUPS)) {
     setup.key.c = unit(setup.key.c);
@@ -521,9 +537,8 @@ vec3 roomFor(vec3 world, float rough, float face) {
     // on a polished one it stays a band. It only adds light, so it cannot open
     // a darker gap between lamps.
     if (uStrip.g > 0.0) col += uStrip * stripLight(world, blur);
-    // The lamps: a loop to a uniform count (see uLoopCounts), since this light
-    // is inlined into every material, dozens of times over.
-    for (int i = 0; i < uLightCount; i++) {
+    ${windows ? 'for (int i = 0; i < uLightCount; i++) {' : `for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+        if (i >= uLightCount) break;`}
         vec3 shape = uLightShape[i];
         float seen = mix(1.0, uLightFace[i], face);
         if (seen <= 0.0) continue;
@@ -550,7 +565,7 @@ vec3 brushed(vec3 n, vec3 v, vec3 across, float rough, float aniso, float face) 
     // No grain (bead-blasted, polished): all seven would look the same way.
     if (aniso <= 0.0) return roomFor(reflect(-v, n), rough, face);
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < uLoopCounts.y; i++) {
+    for (int i = 0; i < ${loopBound('uLoopCounts.y', 7)}; i++) {
         float s = (float(i) - 3.0) / 3.0;
         vec3 ni = normalize(n + across * s * aniso);
         sum += roomFor(reflect(-v, ni), rough, face) * (1.0 - .5 * s * s);
@@ -708,7 +723,7 @@ void main() {
             vec2 uv = vUV;
             float depth = 0.0;
             float below = 1.0 - bevelHeight(reliefT(textureLod(uEngraving, uv, 0.0).b));
-            for (int i = 0; i < uLoopCounts.w; i++) {
+            for (int i = 0; i < ${loopBound('uLoopCounts.w', 40)}; i++) {
                 if (float(i) >= layers || depth >= below) break;
                 uv += stepUV;
                 depth += stepDepth;
@@ -740,7 +755,7 @@ void main() {
         // The side wall is satin and steady: shaded once.
         vec3 wall = metal(SIDE_F0, n, v, max(${f(look.side.rough)}, edgeRough));
         color = vec3(0.0);
-        for (int i = 0; i < uLoopCounts.z; i++) {
+        for (int i = 0; i < ${loopBound('uLoopCounts.z', 8)}; i++) {
             vec2 o = EDGE_SS[i];
             vec3 ns = normalize(n + nDx * o.x + nDy * o.y);
             float facet = abs(vFacet + facetDx * o.x + facetDy * o.y);
@@ -917,7 +932,7 @@ void main() {
         letterDiffuse = room(n, 1.0);
         vec3 plate = color, shaded = vec3(0.0);
         float letterSum = 0.0;
-        for (int sampleIndex = 0; sampleIndex < uLoopCounts.x; sampleIndex++) {
+        for (int sampleIndex = 0; sampleIndex < ${loopBound('uLoopCounts.x', 8)}; sampleIndex++) {
             if (sampleIndex >= samples) break;
             vec2 offset = samples == 8 ? SS8[sampleIndex] : samples == 4 ? SS4[sampleIndex] : vec2(0.0);
             vec2 uvS = texUV + uvDx * offset.x + uvDy * offset.y;
@@ -998,7 +1013,7 @@ void main() {
                 // elsewhere; both only across the first letter's edge.
                 vec3 wordmark = logoColor, first = logoColor;
                 // Share the two wordmark tints without duplicating their room light.
-                for (int tintIndex = 0; tintIndex < uWordmarkTints; tintIndex++) {
+                for (int tintIndex = 0; tintIndex < ${loopBound('uWordmarkTints', 2)}; tintIndex++) {
                     bool initial = tintIndex == 1;
                     if (initial ? firstLetter <= 0.0 : firstLetter >= 1.0) continue;
                     vec3 colour = tinted(logoColor, initial ? uLogoFirstTint : uLogoTint,
@@ -1441,7 +1456,7 @@ function splitTwo(value) {
 
 function cardContent(lang) {
     const base = cards[lang];
-    const edit = (globalThis.__cardLab && globalThis.__cardLab.text) || {};
+    const edit = (settings() && settings().text) || {};
     const role = (edit[`role_${lang}`] || '').trim();
     const login = (edit.email || '').trim() || 'sbmaxx@yandex-team.ru';
     const telegram = ((edit.telegram || '').trim() || 'sbmaxx').replace(/^(https?:\/\/)?t\.me\//, '').replace(/^@/, '');
@@ -1478,14 +1493,14 @@ function textureCanvas(lang, vertical, logo, maxSize) {
     const logoY = plan.logoY;
     // Role and contacts; the lab can add a px or two. Their line spacing grows with them.
     const baseTextSize = vertical ? 12.5 : 13;
-    const textSize = baseTextSize + (globalThis.__cardLab?.bodySize ?? 0);
+    const textSize = baseTextSize + (settings()?.bodySize ?? 0);
     const bodyGrow = textSize / baseTextSize;
     // Name and role stay on one line whenever they fit the plate; only a line
     // that does not fit is split in two, and everything below moves with it.
     const maxWidth = vertical ? width - 2 * 26 : 440;
     // «Тонкая типографика»: small type opened up a little and the large name set
     // a touch tighter, as type is set for print at those sizes (em fractions).
-    const fine = (globalThis.__cardLab?.typography ?? 0) > 0;
+    const fine = (settings()?.typography ?? 0) > 0;
     const trackName = fine ? -.01 : 0, trackBody = fine ? .025 : 0;
     // Tracking glyph by glyph (canvas letterSpacing is not in every browser):
     // each glyph where the untracked line puts it, kerning kept, plus spacing.
@@ -1504,11 +1519,11 @@ function textureCanvas(lang, vertical, logo, maxSize) {
         return context.measureText(value).width + tracked(value, size, tracking) <= maxWidth;
     };
     // The lab can scale the name; the plans are drawn for the size in LAYOUTS.
-    const nameScale = globalThis.__cardLab?.nameScale ?? direction.nameScale ?? 1;
+    const nameScale = settings()?.nameScale ?? direction.nameScale ?? 1;
     // Weights: role and contacts Regular by default, the name Medium; the lab
     // sets each to 400, 500 or 600 (the card fonts' range).
-    const bodyWeight = globalThis.__cardLab?.bodyWeight ?? 400;
-    const nameWeight = globalThis.__cardLab?.nameWeight ?? 500;
+    const bodyWeight = settings()?.bodyWeight ?? 400;
+    const nameWeight = settings()?.nameWeight ?? 500;
     let nameSize = plan.nameSize * nameScale;
     const nameLines = fits(data.name, nameSize, nameWeight, trackName) ? [data.name] : splitTwo(data.name);
     // A single long word can still be wider than the plate: shrink to fit.
@@ -1712,7 +1727,7 @@ function flipCurve(t) {
 }
 
 export class CardRenderer {
-    static async create(canvas) {
+    static async create(canvas, { quiet = false } = {}) {
         const attributes = { alpha: true, antialias: true, premultipliedAlpha: true, powerPreference: 'high-performance' };
         // Refused with a major performance caveat: the browser draws in software.
         let gl = canvas.getContext('webgl2', { ...attributes, failIfMajorPerformanceCaveat: true });
@@ -1747,7 +1762,31 @@ export class CardRenderer {
             Promise.all([passes, cardProgram]).then(([shared, [program]]) => { performance.mark('card:compiled'); return [...shared, program]; }),
             loadCardFont().catch(() => {})
         ]);
-        return new CardRenderer(canvas, gl, images, programs, perf).start();
+        const renderer = new CardRenderer(canvas, gl, images, programs, perf);
+        renderer.quiet = quiet;
+        return renderer.start();
+    }
+
+    // Only motion state crosses between contexts. The new scene owns all of
+    // its textures, shaders, buffers, and its own material settings.
+    takeOver(previous) {
+        for (const key of ['time', 'intro', 'introTime', 'idleWeight', 'rotationX', 'rotationY', 'rotationZ',
+            'velocityX', 'velocityY', 'velocityZ', 'lift', 'zoom', 'zoomVelocity', 'flipAngle', 'flipFrom',
+            'flipTarget', 'flipProgress', 'hoverPointer']) this[key] = previous[key];
+        this.spin = previous.spin ? { ...previous.spin } : null;
+        this.snapPose = false;
+        this.resumeFade = 0;
+        this.fadeCard(1, .6);
+    }
+
+    fadeCard(target, seconds) {
+        this.fadeTarget = target;
+        this.fadeTime = seconds;
+    }
+
+    show() {
+        this.quiet = false;
+        this.edgeKey = null;
     }
 
     // Shared by both backends once the renderer exists: probe, warm up, settle, hold.
@@ -1761,13 +1800,9 @@ export class CardRenderer {
             performance.mark('card:probed');
         }
         await this.warmUp();
-        // Light 3D is cheap everywhere: a short settle; the studio's is capped too.
-        if (this.lite) await this.settle(300, 1000);
-        else await this.settle(1000, 2500);
-        // A deliberate pause: the loader holds for a moment even on fast devices,
-        // then hands over to the intro.
-        const hold = 1400 - performance.now();
-        if (hold > 0) await new Promise(resolve => setTimeout(resolve, hold));
+        // Hand over as soon as the frame cadence has stabilised. Cap the wait
+        // on slow devices, without imposing a fixed delay on fast ones.
+        await this.settle(this.lite ? 1000 : 2500);
         performance.mark('card:ready');
         return this;
     }
@@ -1780,7 +1815,7 @@ export class CardRenderer {
         // The card drawn (see assessDevice): `lite` for light 3D.
         this.perf = perf;
         this.lite = perf.mode === 'lite';
-        if (globalThis.__cardLab) globalThis.__cardRenderer = this;
+        if (settings()) globalThis.__cardRenderer = this;
         this.lightSignature = null;
         // The frame's shader inputs by uniform name, worked out in draw() and
         // handed to whichever backend draws it.
@@ -1806,7 +1841,7 @@ export class CardRenderer {
         this.flipTarget = 0;
         this.flipProgress = 1;
         this.lift = 0;
-        this.restPose = [variation.poseX, variation.poseY, variation.poseZ];
+        this.restPose = [0, 0, 0];
         this.velocityX = 0;
         this.velocityY = 0;
         this.velocityZ = 0;
@@ -1819,9 +1854,19 @@ export class CardRenderer {
         this.hoverPointer = null;
         this.hoveredLink = null;
         this.wantsHighFrameRate = false;
-        // Intro choreography: the plate turns in from the dark while a light sweeps across.
-        this.intro = matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0;
+        const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        this.intro = reduced ? 1 : 0;
         this.introTime = 0;
+        this.resumeFade = 1;
+        this.fadeCard(1, .6);
+        if (resume && !reduced) {
+            this.intro = 1;
+            this.introTime = 10;
+            this.time = resume.time;
+            this.resumeIdle = Number.isFinite(resume.idleWeight) ? resume.idleWeight : 1;
+            this.resumeFade = 0;
+            this.snapPose = true;
+        }
         this.setupGraphics(programs);
     }
 
@@ -1951,6 +1996,16 @@ export class CardRenderer {
         this.switching = this.useMode('lite', reason).finally(() => { this.switching = null; });
     }
 
+    handOver() {
+        try {
+            sessionStorage.setItem(RESUME_KEY, JSON.stringify({
+                at: Date.now(), path: location.pathname, variation, time: this.time, idleWeight: this.idleWeight,
+                lift: this.lift, rotation: [this.rotationX, this.rotationY, this.rotationZ],
+                velocity: [this.velocityX, this.velocityY, this.velocityZ]
+            }));
+        } catch {}
+    }
+
     // Drivers finish shader and pipeline work lazily, on first use. Draw the full
     // pipeline for both faces while the canvas is still hidden, then wait for
     // the GPU, so the intro starts on warm, full-rate frames.
@@ -1969,7 +2024,7 @@ export class CardRenderer {
     // Keep rendering hidden frames until their cost stops falling: drivers finish
     // deferred compilation, the GPU clocks up and uploads complete. Only then is
     // the scene shown and the intro clock started. The loader covers this time.
-    async settle(minimum = 1000, limit = 4000) {
+    async settle(limit = 4000) {
         const intervals = [];
         const start = performance.now();
         let previous = start, frames = 0;
@@ -1988,8 +2043,8 @@ export class CardRenderer {
             // still at zero opacity: the loader can stand on it instead of on a
             // flat colour that the lit backdrop then replaced. (Without the intro
             // the plate is already opaque here, and these frames flip it.)
-            if (frames === 1 && this.intro < 1) document.documentElement.classList.add('webgl-stage');
-            if (now - start < minimum || intervals.length < 16) continue;
+            if (frames === 1 && (this.intro < 1 || this.resumeFade < 1)) document.documentElement.classList.add('webgl-stage');
+            if (intervals.length < 16) continue;
             // Steady: the last frames arrive at the best cadence seen so far.
             const recent = intervals.slice(-12);
             const best = Math.min(...intervals.slice(3));
@@ -2072,7 +2127,7 @@ export class CardRenderer {
     // Display P3, and a half-float buffer shown in extended range. At 0 both
     // leave the browser's default 8-bit sRGB buffer untouched.
     applyOutput() {
-        const gl = this.gl, lab = globalThis.__cardLab, support = this.support ??= outputSupport();
+        const gl = this.gl, lab = settings(), support = this.support ??= outputSupport();
         const wide = support.p3 && lab?.wide > 0;
         const space = wide ? 'display-p3' : 'srgb';
         if (support.p3 && gl.drawingBufferColorSpace !== space) gl.drawingBufferColorSpace = space;
@@ -2139,7 +2194,7 @@ export class CardRenderer {
     // `size` scales every lamp; the light it emits (area × intensity) stays the same.
     uploadLights(setup, keyShape, keyGain, size) {
         const c = this.cardParams;
-        const warmth = globalThis.__cardLab?.warmth ?? 0;
+        const warmth = settings()?.warmth ?? 0;
         const signature = `${setup.title}|${keyShape.title}|${keyGain}|${size}|${warmth}`;
         const toned = color => color === 'fill' ? tinted3(toneOf(color), coolTint(warmth))
             : color === 'key' || !color ? tinted3(toneOf(color), warmTint(warmth)) : toneOf(color);
@@ -2163,11 +2218,8 @@ export class CardRenderer {
         c.uLightFace = pack((light, i) => [light.face ?? faceSees(setup.lamps[i].c)]);
     }
 
-    // Touch screens: the backdrop sits in a fixed dark frame. The safe areas
-    // (status bar, home indicator) are flat dark, then a 160 px ramp leads into
-    // the lit backdrop — the same distance at the top and at the bottom. The dark
-    // colour is a constant per backdrop and also goes to the page, the scene and
-    // thin fixed edge strips: Safari (iOS 26) tints its bars from those, once.
+    // Match the flat safe areas to the page. A scene warming up offscreen
+    // must not repaint the browser chrome while the old scene is visible.
     applyEdges(backdrop) {
         if (!matchMedia('(pointer: coarse)').matches) { this.edges = null; return; }
         const height = this.viewportHeight, { top, bottom } = this.safeInsets || { top: 0, bottom: 0 };
@@ -2177,28 +2229,17 @@ export class CardRenderer {
         const ramp = 160, pad = 8;
         const rgb = [1, 3, 5].map(i => parseInt(backdrop.edge.slice(i, i + 2), 16) / 255);
         this.edges = { fade: [(top + pad) / height, (bottom + pad) / height, ramp / height, ramp / height], top: rgb, bottom: rgb };
-        if (backdrop.edge === this.edgeCss) return;
+        if (this.quiet || backdrop.edge === this.edgeCss) return;
         this.edgeCss = backdrop.edge;
         const color = backdrop.edge;
         document.documentElement.style.backgroundColor = color;
         document.body.style.backgroundColor = color;
-        const scene = document.querySelector('.scene');
-        if (scene) scene.style.backgroundColor = color;
         const meta = document.querySelector('meta[name="theme-color"]');
         if (meta) meta.content = color;
-        for (const side of ['top', 'bottom']) {
-            let strip = document.querySelector(`.safe-edge-${side}`);
-            if (!strip) {
-                strip = Object.assign(document.createElement('div'), { className: `safe-edge safe-edge-${side}` });
-                strip.setAttribute('aria-hidden', 'true');
-                document.body.prepend(strip);
-            }
-            strip.style.backgroundColor = color;
-        }
     }
 
     matchSafeAreas(backdrop) {
-        document.documentElement.classList.toggle('webgl-backdrop', Boolean(backdrop));
+        if (!this.quiet) document.documentElement.classList.toggle('webgl-backdrop', Boolean(backdrop));
     }
 
     deleteTargets() {
@@ -2326,16 +2367,25 @@ export class CardRenderer {
             this.introTime += dt;
             this.intro = Math.min(1, this.introTime / 3.2);
         }
+        if (animate && this.resumeFade !== this.fadeTarget) {
+            const step = this.fadeTime > 0 ? dt / this.fadeTime : 1;
+            this.resumeFade = this.fadeTarget > this.resumeFade
+                ? Math.min(this.fadeTarget, this.resumeFade + step)
+                : Math.max(this.fadeTarget, this.resumeFade - step);
+        }
+        const snap = this.snapPose && animate && !reduced;
+        if (snap) this.idleWeight = this.resumeIdle;
         const introPose = 1 - easeOutCubic(clamp01(this.introTime / 2.4));
         const introLight = 1 - easeInOutCubic(this.intro);
         const introFade = this.intro >= 1 ? 1 : ease(clamp01(this.introTime / .9));
         // The shadow comes with the plate: arriving seconds later, it slid in
         // under a card that had hung ungrounded (see the shadow's light below).
-        const shadowFade = introFade;
+        const fade = ease(this.resumeFade);
+        const shadowFade = introFade * fade;
 
         // Demo stand overrides (only present on /lab/).
-        const lab = globalThis.__cardLab;
-        this.wantsHighFrameRate = Boolean(lab && !lab.exported) || (this.intro < 1 && !reduced);
+        const lab = settings();
+        this.wantsHighFrameRate = Boolean(lab && !lab.exported) || ((this.intro < 1 || this.resumeFade !== this.fadeTarget) && !reduced);
 
         const lightPhase = this.time * Math.PI * 2 / variation.lightPeriod + variation.lightPhase;
         // The light orbit widens the key's path into a broad figure in front of
@@ -2393,16 +2443,19 @@ export class CardRenderer {
             // The plate comes toward the viewer while it turns over.
             flipDepth = progress >= 1 ? 0 : Math.sin(Math.PI * Math.min(1, progress / .85)) * .45;
         }
-        const targetX = variation.poseX + (reduced ? 0 : rx * Math.PI / 180 + breathX);
-        const targetY = variation.poseY + (reduced ? 0 : ry * Math.PI / 180 + breathY);
+        const targetX = reduced ? 0 : rx * Math.PI / 180 + breathX;
+        const targetY = reduced ? 0 : ry * Math.PI / 180 + breathY;
         // A tall portrait plate shows any roll as a slanted left edge of the text:
         // it keeps its tilt and sway but no resting or idle roll.
         const roll = this.vertical ? 0 : 1;
-        const targetZ = roll * variation.poseZ + (reduced ? 0 : rz * Math.PI / 180 + Math.sin(idleTime * .36 + variation.phaseZ) * .025 * idleStrength * roll);
+        const targetZ = reduced ? 0 : rz * Math.PI / 180 + Math.sin(idleTime * .36 + variation.phaseZ) * .025 * idleStrength * roll;
         const blend = reduced ? 1 : 1 - Math.exp(-dt * 3);
         if (reduced) {
             this.rotationX = targetX; this.rotationY = targetY; this.rotationZ = targetZ;
             this.velocityX = this.velocityY = this.velocityZ = 0;
+        } else if (snap && resume.rotation?.length === 3) {
+            [this.rotationX, this.rotationY, this.rotationZ] = resume.rotation;
+            [this.velocityX, this.velocityY, this.velocityZ] = resume.velocity;
         } else if (!freezeTilt) {
             const response = dragging ? 16 : 8;
             [this.rotationX, this.velocityX] = follow(this.rotationX, this.velocityX, targetX, response, dt);
@@ -2413,8 +2466,10 @@ export class CardRenderer {
         }
         if (!freezeTilt || reduced) {
             const targetLift = Math.sin(idleTime * .55 + variation.floatPhase) * .06 * idleStrength;
-            this.lift += (targetLift - this.lift) * blend;
+            if (snap && Number.isFinite(resume.lift)) this.lift = resume.lift;
+            else this.lift += (targetLift - this.lift) * blend;
         }
+        if (snap) this.snapPose = false;
         const pixelsPerUnit = this.viewportHeight * this.projection[5] / 14;
         // The lab's card size scales the plate; the default .8 is the original size.
         const size = lab ? lab.cardSize : (direction.cardSize ?? .8);
@@ -2428,10 +2483,10 @@ export class CardRenderer {
         const plateScale = Math.min(target / wide, (this.viewportWidth - padX) / wide, (this.viewportHeight - padY) / tall);
         if (reduced) { this.zoom = zoom; this.zoomVelocity = 0; }
         else [this.zoom, this.zoomVelocity] = follow(this.zoom, this.zoomVelocity, zoom, 10, dt);
-        const lift = this.lift + (this.touchLandscape ? 24 / pixelsPerUnit : 0) - introPose * .18;
+        const lift = this.lift + (this.touchLandscape ? 24 / pixelsPerUnit : 0);
         // The plate turns in from slightly in front, never behind the backdrop.
-        const tilt = modelMatrix(this.rotationX + introPose * variation.introTip, this.rotationY - introPose * variation.introTurn * variation.introSide,
-            this.zoom * plateScale * (1 - introPose * .06), lift, this.rotationZ + introPose * variation.introRoll, flipDepth + introPose * variation.introDepth);
+        const tilt = modelMatrix(this.rotationX, this.rotationY, this.zoom * plateScale * (1 - introPose * .06),
+            lift, this.rotationZ, flipDepth + introPose * variation.introDepth);
         const flip = modelMatrix(this.vertical ? 0 : this.flipAngle, this.vertical ? this.flipAngle : 0, 1, 0);
         this.model = multiplyMatrices(tilt, flip);
         this.hoveredLink = this.hoverPointer && !dragging && !freezeHover
@@ -2450,13 +2505,12 @@ export class CardRenderer {
         // metal's reflectance taken as a colour (about the studio's tone).
         c.uLitePlate = plate.lite?.plate || plate.f0 || [.5, .5, .5];
         c.uLiteRim = plate.lite?.rim || [.35, .9];
-        // The plate is solid within a third of a second and lit over the
-        // intro's fade: it comes out of the dark as a black shape the light
-        // finds, not a translucent ghost of itself over the studio.
-        c.uOpacity = this.intro >= 1 ? 1 : ease(clamp01(this.introTime / .3));
-        c.uReveal = introFade;
         const backdrop = BACKDROPS[(lab && lab.backdrop) || defaultBackdrop] || null;
         this.backdrop = backdrop;
+        // A light background calls for a fade instead of a black silhouette.
+        const fadeIn = backdrop?.reveal === 'fade';
+        c.uOpacity = (this.intro >= 1 ? 1 : fadeIn ? introFade : ease(clamp01(this.introTime / .3))) * fade;
+        c.uReveal = fadeIn ? 1 : introFade;
         c.uRoomBase = backdrop ? backdrop.roomBase : 0;
         c.uBounce = (backdrop ? backdrop.bounce : 1) * setup.bounce;
         const keyShape = KEY_SHAPES[lab ? lab.keyShape : direction.keyShape] || KEY_SHAPES.round;
@@ -2527,7 +2581,7 @@ export class CardRenderer {
         if (paint) this.render(backdrop, focusLink);
 
         this.matchSafeAreas(backdrop);
-        return this.intro < 1 || this.flipProgress < 1 || Boolean(this.spin) || Math.abs(targetX - this.rotationX) + Math.abs(targetY - this.rotationY)
+        return this.intro < 1 || this.resumeFade !== this.fadeTarget || this.flipProgress < 1 || Boolean(this.spin) || Math.abs(targetX - this.rotationX) + Math.abs(targetY - this.rotationY)
             + Math.abs(zoom - this.zoom) + Math.abs(this.zoomVelocity)
             + Math.abs(targetZ - this.rotationZ) + Math.abs(this.velocityZ)
             + Math.abs(this.velocityX) + Math.abs(this.velocityY) > .0005;

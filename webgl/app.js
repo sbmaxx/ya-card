@@ -4,12 +4,13 @@ import { CardRenderer } from './renderer.js';
     'use strict';
     const root = document.documentElement;
     const scene = document.querySelector('.scene');
-    const canvas = document.querySelector('#card-canvas');
+    let canvas = document.querySelector('#card-canvas');
     const ambient = document.querySelector('.ambient');
     const shadow = document.querySelector('.card-shadow polygon');
     const shadowDensity = document.querySelector('#shadow-density');
     const shadowFilter = document.querySelector('#shadow-soften');
     let renderer = null;
+    let paused = false;
     let contextLost = false;
     let previousTime = performance.now();
     let lastDraw = 0;
@@ -132,7 +133,7 @@ import { CardRenderer } from './renderer.js';
     // Reduced-motion scenes stop requesting frames once the flip settles.
     function render(now = performance.now()) {
         frame = 0;
-        if (!renderer || contextLost || document.hidden) return;
+        if (!renderer || contextLost || document.hidden || paused) return;
         const animate = !reducedMotion.matches;
         const interacting = gesture || renderer.flipProgress < 1 || renderer.spinning || motionSettling || renderer.wantsHighFrameRate || now - lastPointerMove < 500;
         const interval = interacting ? 1000 / 60 : 1000 / 30;
@@ -459,7 +460,8 @@ import { CardRenderer } from './renderer.js';
     // toolbars can change the page's height with no event at all: the canvas
     // kept a buffer for the old size and the card was drawn squashed. The
     // canvas's own box, observed after layout, is the size that counts.
-    if ('ResizeObserver' in window) new ResizeObserver(onResize).observe(canvas);
+    const observer = 'ResizeObserver' in window ? new ResizeObserver(onResize) : null;
+    observer?.observe(canvas);
     window.addEventListener('blur', () => {
         renderer?.spinRelease();
         pendingClick = null;
@@ -545,25 +547,163 @@ import { CardRenderer } from './renderer.js';
         setLanguage(lang, false);
         scene.removeAttribute('tabindex');
     }
-    canvas.addEventListener('webglcontextlost', event => {
-        event.preventDefault();
-        contextLost = true;
-        cancelAnimationFrame(frame); frame = 0;
-        // With a separate plain version, wait for restoration behind the loader.
-        if (window.cardFallbackUrl) {
-            root.classList.remove('webgl-ready');
-            root.classList.add('webgl-loading');
-            return;
+    let contextEvents = new AbortController();
+    function listenForContext() {
+        const signal = contextEvents.signal;
+        canvas.addEventListener('webglcontextlost', event => {
+            event.preventDefault();
+            contextLost = true;
+            cancelAnimationFrame(frame); frame = 0;
+            // With a separate plain version, wait for restoration behind the loader.
+            if (window.cardFallbackUrl) {
+                root.classList.remove('webgl-ready');
+                root.classList.add('webgl-loading');
+                return;
+            }
+            showFallback();
+        }, { signal });
+        canvas.addEventListener('webglcontextrestored', async () => {
+            renderer = null;
+            await initialize();
+            scene.tabIndex = 0;
+            setLanguage(lang, false);
+            if (document.activeElement.matches('.face a')) updateFocusedAnchor(document.activeElement);
+        }, { signal });
+    }
+    listenForContext();
+
+    // Only the two home pages include the second scene. The entry renderer
+    // stays inline so a first visit doesn't require an extra round trip.
+    let switching = false;
+    const sceneUrl = theme => {
+        const url = new URL(__CARD_SCENE__, document.baseURI);
+        url.searchParams.set('theme', theme);
+        return url.href;
+    };
+    const preloaded = new Set();
+
+    async function blendColours(from, to, duration) {
+        const meta = document.querySelector('meta[name="theme-color"]');
+        const inline = [root, document.body].map(element => element.style.backgroundColor);
+        const mix = (a, b, weight) => a.map((v, i) => Math.round(v + (b[i] - v) * weight));
+        const start = performance.now();
+        for (let t = 0; t < 1;) {
+            t = Math.min(1, (performance.now() - start) / duration);
+            const weight = t < .5 ? 2 * t * t : 1 - 2 * (1 - t) ** 2;
+            const background = `rgb(${mix(from.background, to.background, weight).join(',')})`;
+            root.style.backgroundColor = document.body.style.backgroundColor = background;
+            meta?.setAttribute('content', background);
+            root.style.setProperty('--loader', mix(from.loader, to.loader, weight).join(' '));
+            root.style.setProperty('--glint', `rgb(${mix(from.glint, to.glint, weight).join(',')})`);
+            await new Promise(resolve => requestAnimationFrame(resolve));
         }
-        showFallback();
-    });
-    canvas.addEventListener('webglcontextrestored', async () => {
-        renderer = null;
-        await initialize();
-        scene.tabIndex = 0;
-        setLanguage(lang, false);
-        if (document.activeElement.matches('.face a')) updateFocusedAnchor(document.activeElement);
-    });
+        const end = `rgb(${to.background.join(',')})`;
+        [root, document.body].forEach((element, index) => {
+            element.style.backgroundColor = inline[index] ? end : '';
+        });
+        meta?.setAttribute('content', getComputedStyle(root).getPropertyValue('--edge').trim());
+        root.style.removeProperty('--loader');
+        root.style.removeProperty('--glint');
+    }
+
+    // Read resolved colours so the transition also follows Safari's edge
+    // colour and the theme-specific custom properties used by the loader.
+    const colours = () => {
+        const swatch = Object.assign(document.createElement('i'), { hidden: true });
+        document.body.append(swatch);
+        const rgb = value => {
+            swatch.style.color = value;
+            return getComputedStyle(swatch).color.match(/[\d.]+/g).slice(0, 3).map(Number);
+        };
+        const style = getComputedStyle(root);
+        const result = {
+            background: rgb(getComputedStyle(root).backgroundColor),
+            loader: style.getPropertyValue('--loader').trim().split(/\s+/).map(Number),
+            glint: rgb(style.getPropertyValue('--glint').trim())
+        };
+        swatch.remove();
+        return result;
+    };
+
+    if (typeof __CARD_SCENE__ !== 'undefined') {
+        globalThis.__cardSwitchTheme = async function (theme, apply) {
+            if (!__CARD_PRESETS__[theme] || switching || !renderer || contextLost || !root.classList.contains('webgl-ready')) return false;
+            switching = true;
+            const old = renderer, oldCanvas = canvas, oldPreset = globalThis.__cardPreset;
+            root.classList.add('theme-loading');
+            if (reducedMotion.matches) old.resumeFade = 0;
+            else old.fadeCard(0, .4);
+            schedule();
+            for (const start = performance.now(); old.resumeFade > 0 && performance.now() - start < 1500;) {
+                await new Promise(resolve => setTimeout(resolve, 16));
+            }
+            paused = true;
+            const before = colours();
+            root.classList.add('theme-switching');
+            apply();
+            if (!reducedMotion.matches) await blendColours(before, colours(), 450);
+
+            // Warm up in a second context. The old canvas remains available
+            // until the new renderer can draw the same pose and language.
+            const nextCanvas = Object.assign(document.createElement('canvas'), { className: 'card-canvas-next' });
+            nextCanvas.setAttribute('aria-hidden', 'true');
+            oldCanvas.after(nextCanvas);
+            let next = null;
+            try {
+                globalThis.__cardPreset = __CARD_PRESETS__[theme];
+                old.handOver();
+                const { CardRenderer: NextRenderer } = await import(sceneUrl(theme));
+                const ready = NextRenderer.create(nextCanvas, { quiet: true }).then(value => next = value);
+                const timeout = new Promise((resolve, reject) => setTimeout(() => reject(new Error('scene too slow')), 15000));
+                await Promise.race([ready, timeout]);
+                globalThis.__cardRenderer = old;
+                if (contextLost || renderer !== old) throw new Error('scene changed meanwhile');
+                next.onSpinSettle = old.onSpinSettle;
+                next.takeOver(old);
+                if (reducedMotion.matches) next.resumeFade = 1;
+
+                contextEvents.abort();
+                contextEvents = new AbortController();
+                observer?.unobserve(oldCanvas);
+                oldCanvas.remove();
+                old.destroy();
+                old.gl.getExtension('WEBGL_lose_context')?.loseContext();
+                root.classList.remove('theme-switching', 'theme-loading');
+                nextCanvas.className = '';
+                nextCanvas.id = 'card-canvas';
+                renderer = next;
+                canvas = nextCanvas;
+                listenForContext();
+                observer?.observe(nextCanvas);
+                next.resize();
+                next.show();
+                globalThis.__cardRenderer = next;
+                window.dispatchEvent(new Event('card-mode'));
+                watchFrom = performance.now() + 2000;
+                previousTime = performance.now();
+                paused = false;
+                schedule();
+                return true;
+            } catch (error) {
+                console.warn('Theme switch without a reload failed; reloading.', error);
+                globalThis.__cardPreset = oldPreset;
+                globalThis.__cardRenderer = old;
+                if (next) {
+                    next.destroy();
+                    next.gl.getExtension('WEBGL_lose_context')?.loseContext();
+                }
+                nextCanvas.remove();
+                return false;
+            } finally {
+                switching = false;
+            }
+        };
+        globalThis.__cardPreloadTheme = function (theme) {
+            if (preloaded.has(theme)) return;
+            preloaded.add(theme);
+            document.head.append(Object.assign(document.createElement('link'), { rel: 'modulepreload', href: sceneUrl(theme) }));
+        };
+    }
     window.addEventListener('pagehide', event => {
         cancelAnimationFrame(frame); frame = 0;
         if (!event.persisted) renderer?.destroy();

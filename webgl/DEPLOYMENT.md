@@ -1,3 +1,50 @@
+# Homepage on the webgl branch
+
+The October 2, 2026 homepage was reconstructed from `windows-compile`
+(`f97dacf`) and the deployed files. The reference checksums come from
+the active files served on December 11, 2026. They describe this release
+only. Future intentional changes will produce different hashes.
+
+## Reproduce the release
+
+From `webgl/`, use the Node.js version in `.nvmrc` for the same gzip
+encoder. Run `npm ci` and `npm run build`, then check all ten files.
+
+```sh
+(cd dist/home && shasum -a 256 -c ../../test/homepage-20261002.sha256)
+```
+
+For browser checks, use Chrome and Playwright installed separately.
+Set `PLAYWRIGHT_MODULE` to the absolute path of Playwright's `index.mjs`
+if it is outside this project. The test serves the build on loopback,
+switches themes twice and flips the card on both language routes.
+
+```sh
+npm run test:home
+CARD_RENDER=full npm run test:home
+```
+
+## Publication scope
+
+Only `dist/home/` belongs to this build. The first scene is inline.
+A theme change loads `card-scene-<hash>.js`, and light graphics can load
+`card-lite-<hash>.js`. Serve these modules from the site root. The current
+nginx rules for precompressed HTML and scenes are in `deploy/nginx-site.conf`.
+
+When publishing, back up the active files, upload scripts and their compressed
+copies before switching both HTML files and their encodings. Preserve older
+hashed modules for open tabs. Keep other paths in place, including the
+`/plain/` fallback and the existing Open Graph images. A rollback restores
+the previous HTML files with both encodings and their referenced modules.
+A push to `webgl` does not publish the site.
+
+---
+
+## Historical deployment notes through September 2026
+
+The paths, checksums, rollback examples and build instructions below describe
+earlier deployments.
+
 # Production: rozhdestvenskiy.ru
 
 Published from this standalone `webgl/` version on 2026-09-24.

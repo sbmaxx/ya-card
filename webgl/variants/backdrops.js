@@ -16,7 +16,7 @@ export const BACKDROPS = {
     // is a dark line on it.
     paper: { title: 'Светлый', wall: [.72669, .69673, .64606], floor: [.72669, .69673, .64606], pool: [0, 0, 0], vignette: 0,
         grain: .010, shadow: .4, roomBase: .20, bounce: 1.9, css: '#d8d4cd', edge: '#d8d4cd', loader: '#4a4239', glint: '#1d1a17',
-        chip: '255 255 255 / .4' }
+        chip: '255 255 255 / .4', reveal: 'fade' }
 };
 // The lab and old links open on the dark one.
 export const DEFAULT_BACKDROP = 'velvet';
